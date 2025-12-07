@@ -1,0 +1,483 @@
+#!/bin/bash
+
+# git-identity - A CLI utility for managing git identities in local repositories
+# Sets user.name and user.email for the current repository based on an email address
+# Also manages SSH keys for GitHub with per-identity key selection
+
+set -e
+
+SCRIPT_NAME="git-identity"
+VERSION="2.0.0"
+
+# Prefix for SSH key files to differentiate from other keys
+SSH_KEY_PREFIX="gitid_"
+SSH_DIR="$HOME/.ssh"
+SSH_CONFIG="$SSH_DIR/config"
+
+# Extract username from email address
+# e.g., "john.doe@example.com" -> "John Doe"
+extract_name_from_email() {
+    local email="$1"
+    local local_part="${email%%@*}"
+
+    # Replace common separators with spaces
+    local name="${local_part//[._-]/ }"
+
+    # Capitalize each word
+    local result=""
+    for word in $name; do
+        # Capitalize first letter, lowercase rest
+        local capitalized="$(echo "${word:0:1}" | tr '[:lower:]' '[:upper:]')$(echo "${word:1}" | tr '[:upper:]' '[:lower:]')"
+        if [[ -z "$result" ]]; then
+            result="$capitalized"
+        else
+            result="$result $capitalized"
+        fi
+    done
+
+    echo "$result"
+}
+
+# Extract local part from email (before @)
+extract_local_part() {
+    local email="$1"
+    echo "${email%%@*}"
+}
+
+# Generate hostname alias from email
+# e.g., "john.doe@example.com" -> "john.doe.github.com"
+generate_host_alias() {
+    local email="$1"
+    local local_part=$(extract_local_part "$email")
+    # Replace underscores with hyphens for valid hostname
+    local sanitized="${local_part//_/-}"
+    echo "${sanitized}.github.com"
+}
+
+# Generate SSH key filename from email
+generate_key_filename() {
+    local email="$1"
+    local local_part=$(extract_local_part "$email")
+    # Sanitize for filename: replace special chars with underscores
+    local sanitized="${local_part//[^a-zA-Z0-9]/_}"
+    echo "${SSH_KEY_PREFIX}${sanitized}"
+}
+
+# Validate email format
+validate_email() {
+    local email="$1"
+    if [[ "$email" =~ ^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$ ]]; then
+        return 0
+    else
+        return 1
+    fi
+}
+
+# Check if we're in a git repository
+check_git_repo() {
+    if ! git rev-parse --git-dir > /dev/null 2>&1; then
+        echo "Error: Not in a git repository" >&2
+        exit 1
+    fi
+}
+
+# Ensure SSH directory exists
+ensure_ssh_dir() {
+    if [[ ! -d "$SSH_DIR" ]]; then
+        mkdir -p "$SSH_DIR"
+        chmod 700 "$SSH_DIR"
+    fi
+}
+
+# Show current git identity
+show_current() {
+    check_git_repo
+
+    local name=$(git config --local user.name 2>/dev/null || echo "(not set)")
+    local email=$(git config --local user.email 2>/dev/null || echo "(not set)")
+
+    echo "Current local git identity:"
+    echo "  Name:  $name"
+    echo "  Email: $email"
+
+    if [[ "$email" != "(not set)" ]]; then
+        local host_alias=$(generate_host_alias "$email")
+        local key_name=$(generate_key_filename "$email")
+        local key_path="$SSH_DIR/$key_name"
+
+        echo ""
+        echo "SSH configuration:"
+        echo "  Host alias: $host_alias"
+        if [[ -f "$key_path" ]]; then
+            echo "  SSH key:    $key_path (exists)"
+        else
+            echo "  SSH key:    $key_path (not created)"
+        fi
+    fi
+}
+
+# Set git identity
+set_identity() {
+    local email="$1"
+
+    check_git_repo
+
+    if ! validate_email "$email"; then
+        echo "Error: Invalid email format: $email" >&2
+        exit 1
+    fi
+
+    local name=$(extract_name_from_email "$email")
+
+    git config --local user.name "$name"
+    git config --local user.email "$email"
+
+    local host_alias=$(generate_host_alias "$email")
+    local key_name=$(generate_key_filename "$email")
+    local key_path="$SSH_DIR/$key_name"
+
+    echo "Git identity set for this repository:"
+    echo "  Name:  $name"
+    echo "  Email: $email"
+    echo ""
+    echo "GitHub SSH host alias: $host_alias"
+
+    if [[ -f "$key_path" ]]; then
+        echo "SSH key exists: $key_path"
+    else
+        echo ""
+        echo "Note: SSH key not found for this identity."
+        echo "Run '$SCRIPT_NAME create $email' to create one."
+    fi
+}
+
+# Clear local git identity
+clear_identity() {
+    check_git_repo
+
+    git config --local --unset user.name 2>/dev/null || true
+    git config --local --unset user.email 2>/dev/null || true
+
+    echo "Local git identity cleared."
+}
+
+# Add or update SSH config entry for a host alias
+update_ssh_config() {
+    local host_alias="$1"
+    local key_path="$2"
+
+    ensure_ssh_dir
+
+    # Create config file if it doesn't exist
+    if [[ ! -f "$SSH_CONFIG" ]]; then
+        touch "$SSH_CONFIG"
+        chmod 600 "$SSH_CONFIG"
+    fi
+
+    # Check if entry already exists
+    if grep -q "^Host ${host_alias}$" "$SSH_CONFIG" 2>/dev/null; then
+        echo "Updating existing SSH config entry for $host_alias"
+        # Remove existing entry (from Host line to next Host line or end of file)
+        local temp_file=$(mktemp)
+        awk -v host="$host_alias" '
+            BEGIN { skip = 0 }
+            /^Host / {
+                if ($2 == host) {
+                    skip = 1
+                    next
+                } else {
+                    skip = 0
+                }
+            }
+            !skip { print }
+        ' "$SSH_CONFIG" > "$temp_file"
+        mv "$temp_file" "$SSH_CONFIG"
+    fi
+
+    # Append new entry
+    cat >> "$SSH_CONFIG" << EOF
+
+# Git identity: $host_alias (managed by git-identity)
+Host $host_alias
+    HostName github.com
+    User git
+    IdentityFile $key_path
+    IdentitiesOnly yes
+EOF
+
+    echo "SSH config updated for host alias: $host_alias"
+}
+
+# Remove SSH config entry for a host alias
+remove_ssh_config() {
+    local host_alias="$1"
+
+    if [[ ! -f "$SSH_CONFIG" ]]; then
+        return
+    fi
+
+    if grep -q "^Host ${host_alias}$" "$SSH_CONFIG" 2>/dev/null; then
+        local temp_file=$(mktemp)
+        awk -v host="$host_alias" '
+            BEGIN { skip = 0 }
+            /^# Git identity:.*\(managed by git-identity\)$/ {
+                getline next_line
+                if (next_line ~ "^Host " host "$") {
+                    skip = 1
+                    next
+                } else {
+                    print
+                    print next_line
+                    next
+                }
+            }
+            /^Host / {
+                if ($2 == host) {
+                    skip = 1
+                    next
+                } else {
+                    skip = 0
+                }
+            }
+            !skip { print }
+        ' "$SSH_CONFIG" > "$temp_file"
+        mv "$temp_file" "$SSH_CONFIG"
+        echo "Removed SSH config entry for $host_alias"
+    fi
+}
+
+# Create SSH key for an identity
+create_key() {
+    local email="$1"
+
+    if ! validate_email "$email"; then
+        echo "Error: Invalid email format: $email" >&2
+        exit 1
+    fi
+
+    ensure_ssh_dir
+
+    local key_name=$(generate_key_filename "$email")
+    local key_path="$SSH_DIR/$key_name"
+    local host_alias=$(generate_host_alias "$email")
+
+    if [[ -f "$key_path" ]]; then
+        echo "Error: SSH key already exists: $key_path" >&2
+        echo "Use '$SCRIPT_NAME delete $email' to remove it first." >&2
+        exit 1
+    fi
+
+    echo "Creating SSH key for identity: $email"
+    echo "Key file: $key_path"
+    echo ""
+
+    # Generate ED25519 key (recommended for GitHub)
+    ssh-keygen -t ed25519 -C "$email" -f "$key_path"
+
+    # Update SSH config
+    update_ssh_config "$host_alias" "$key_path"
+
+    echo ""
+    echo "SSH key created successfully!"
+    echo ""
+    echo "Host alias for git remotes: $host_alias"
+    echo ""
+    echo "Public key (add this to GitHub):"
+    echo "----------------------------------------"
+    cat "${key_path}.pub"
+    echo "----------------------------------------"
+    echo ""
+    echo "To use this identity with a repository, update the remote URL:"
+    echo "  git remote set-url origin git@${host_alias}:<user>/<repo>.git"
+    echo ""
+    echo "Or clone using the host alias:"
+    echo "  git clone git@${host_alias}:<user>/<repo>.git"
+}
+
+# List all managed SSH keys
+list_keys() {
+    ensure_ssh_dir
+
+    echo "Managed SSH keys (prefix: ${SSH_KEY_PREFIX}):"
+    echo ""
+
+    local found=0
+    for key_file in "$SSH_DIR"/${SSH_KEY_PREFIX}*; do
+        # Skip if no matches (glob returns pattern if no matches)
+        [[ -e "$key_file" ]] || continue
+        # Skip public keys, only show private keys
+        [[ "$key_file" == *.pub ]] && continue
+
+        found=1
+        local key_name=$(basename "$key_file")
+        local pub_key="${key_file}.pub"
+
+        echo "Key: $key_name"
+        echo "  Path: $key_file"
+
+        if [[ -f "$pub_key" ]]; then
+            # Extract email from public key comment
+            local comment=$(awk '{print $3}' "$pub_key" 2>/dev/null)
+            if [[ -n "$comment" ]]; then
+                echo "  Email: $comment"
+                local host_alias=$(generate_host_alias "$comment")
+                echo "  Host alias: $host_alias"
+            fi
+            echo "  Public key: $pub_key"
+        fi
+        echo ""
+    done
+
+    if [[ $found -eq 0 ]]; then
+        echo "No managed SSH keys found."
+        echo "Use '$SCRIPT_NAME create <email>' to create one."
+    fi
+}
+
+# Delete SSH key for an identity
+delete_key() {
+    local email="$1"
+
+    if ! validate_email "$email"; then
+        echo "Error: Invalid email format: $email" >&2
+        exit 1
+    fi
+
+    local key_name=$(generate_key_filename "$email")
+    local key_path="$SSH_DIR/$key_name"
+    local host_alias=$(generate_host_alias "$email")
+
+    if [[ ! -f "$key_path" ]]; then
+        echo "Error: SSH key not found: $key_path" >&2
+        exit 1
+    fi
+
+    echo "This will delete the SSH key for: $email"
+    echo "  Private key: $key_path"
+    echo "  Public key:  ${key_path}.pub"
+    echo ""
+    read -p "Are you sure? (y/N) " -n 1 -r
+    echo ""
+
+    if [[ $REPLY =~ ^[Yy]$ ]]; then
+        rm -f "$key_path" "${key_path}.pub"
+        remove_ssh_config "$host_alias"
+        echo "SSH key deleted."
+    else
+        echo "Cancelled."
+    fi
+}
+
+# Show public key for an identity
+show_pubkey() {
+    local email="$1"
+
+    if ! validate_email "$email"; then
+        echo "Error: Invalid email format: $email" >&2
+        exit 1
+    fi
+
+    local key_name=$(generate_key_filename "$email")
+    local pub_key="$SSH_DIR/${key_name}.pub"
+
+    if [[ ! -f "$pub_key" ]]; then
+        echo "Error: Public key not found: $pub_key" >&2
+        echo "Use '$SCRIPT_NAME create $email' to create a key." >&2
+        exit 1
+    fi
+
+    cat "$pub_key"
+}
+
+# Show usage
+usage() {
+    cat << EOF
+$SCRIPT_NAME v$VERSION - Manage git identities and SSH keys for GitHub
+
+Usage:
+    $SCRIPT_NAME <email>           Set git identity for current repository
+    $SCRIPT_NAME show              Show current local git identity
+    $SCRIPT_NAME clear             Clear local git identity
+
+SSH Key Management:
+    $SCRIPT_NAME create <email>    Create SSH key for an identity
+    $SCRIPT_NAME list              List all managed SSH keys
+    $SCRIPT_NAME delete <email>    Delete SSH key for an identity
+    $SCRIPT_NAME pubkey <email>    Show public key for an identity
+
+    $SCRIPT_NAME help              Show this help message
+
+Examples:
+    # Set identity for current repository
+    $SCRIPT_NAME john.doe@example.com
+
+    # Create SSH key for a new identity
+    $SCRIPT_NAME create john.doe@example.com
+
+    # List all managed SSH keys
+    $SCRIPT_NAME list
+
+The username is automatically derived from the email address:
+    john.doe@example.com    -> John Doe
+    jane_smith@company.org  -> Jane Smith
+
+SSH Key Scheme:
+    Each identity gets a unique hostname alias for GitHub:
+    john.doe@example.com    -> john.doe.github.com
+
+    Use this alias in your git remote URLs to automatically select
+    the correct SSH key for each identity:
+    git@john.doe.github.com:user/repo.git
+
+    The SSH config (~/.ssh/config) is automatically updated to map
+    these aliases to github.com with the appropriate identity key.
+EOF
+}
+
+# Main
+case "${1:-}" in
+    "")
+        usage
+        exit 1
+        ;;
+    help|--help|-h)
+        usage
+        exit 0
+        ;;
+    show|--show|-s)
+        show_current
+        ;;
+    clear|--clear|-c)
+        clear_identity
+        ;;
+    list|--list|-l)
+        list_keys
+        ;;
+    create)
+        if [[ -z "${2:-}" ]]; then
+            echo "Error: Email address required" >&2
+            echo "Usage: $SCRIPT_NAME create <email>" >&2
+            exit 1
+        fi
+        create_key "$2"
+        ;;
+    delete)
+        if [[ -z "${2:-}" ]]; then
+            echo "Error: Email address required" >&2
+            echo "Usage: $SCRIPT_NAME delete <email>" >&2
+            exit 1
+        fi
+        delete_key "$2"
+        ;;
+    pubkey)
+        if [[ -z "${2:-}" ]]; then
+            echo "Error: Email address required" >&2
+            echo "Usage: $SCRIPT_NAME pubkey <email>" >&2
+            exit 1
+        fi
+        show_pubkey "$2"
+        ;;
+    *)
+        set_identity "$1"
+        ;;
+esac
