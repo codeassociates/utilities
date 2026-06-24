@@ -1,0 +1,139 @@
+#!/bin/bash
+
+# git-recursive - Operate on many git repositories cloned under a parent directory
+# Discovers cloned repositories in subdirectories and reports their status, so it
+# is easy to see which ones have uncommitted work or commits that need pushing.
+
+set -e
+
+SCRIPT_NAME="git-recursive"
+VERSION="1.0.0"
+
+# Run a git command against a specific repository directory
+git_in() {
+    local dir="$1"
+    shift
+    git -C "$dir" "$@" 2>/dev/null
+}
+
+# Determine and print the status of a single discovered repository.
+# Reports "local changes" if the working tree is dirty, "pending commit"
+# if there are commits not yet pushed to the upstream, "no upstream" if the
+# branch has nothing to push to, or "clean" if there is nothing outstanding.
+report_repo() {
+    local dir="$1"
+    local rel="${dir#"$ROOT"/}"
+    [[ "$rel" == "$dir" ]] && rel="."
+
+    local states=()
+
+    # Uncommitted work in the working tree (staged, modified or untracked)
+    if [[ -n "$(git_in "$dir" status --porcelain)" ]]; then
+        states+=("local changes")
+    fi
+
+    # Commits that exist locally but have not been pushed
+    if git_in "$dir" rev-parse --abbrev-ref --symbolic-full-name '@{upstream}' >/dev/null; then
+        local ahead
+        ahead=$(git_in "$dir" rev-list --count '@{upstream}..HEAD')
+        if [[ "${ahead:-0}" -gt 0 ]]; then
+            states+=("pending commit")
+        fi
+    elif git_in "$dir" rev-parse HEAD >/dev/null; then
+        # Branch has commits but no upstream to push them to
+        states+=("no upstream")
+    fi
+
+    local status
+    if [[ ${#states[@]} -eq 0 ]]; then
+        status="clean"
+    else
+        printf -v status '%s, ' "${states[@]}"
+        status="${status%, }"
+    fi
+
+    printf '%-50s %s\n' "$rel" "$status"
+}
+
+# Recursively walk a directory tree. When a cloned repository is found it is
+# reported and not descended into, since repos are never cloned inside repos.
+scan_dir() {
+    local dir="$1"
+
+    # A cloned repository has a .git entry (directory, or a file for worktrees)
+    if [[ -e "$dir/.git" ]]; then
+        report_repo "$dir"
+        return
+    fi
+
+    local entry
+    for entry in "$dir"/*/; do
+        [[ -d "$entry" ]] || continue
+        scan_dir "${entry%/}"
+    done
+}
+
+# "status" subcommand entry point
+cmd_status() {
+    local parent="${1:-$PWD}"
+
+    if [[ ! -d "$parent" ]]; then
+        echo "Error: Not a directory: $parent" >&2
+        exit 1
+    fi
+
+    # Normalise to an absolute path so relative output is stable
+    ROOT="$(cd "$parent" && pwd)"
+
+    scan_dir "$ROOT"
+}
+
+# Show usage
+usage() {
+    cat << EOF
+$SCRIPT_NAME v$VERSION - Status across many cloned git repositories
+
+Usage:
+    $SCRIPT_NAME status [parent-dir]   Report the status of every cloned
+                                       repository found under parent-dir
+                                       (defaults to the current directory)
+
+    $SCRIPT_NAME help                  Show this help message
+
+Each repository found under the parent directory is reported with one or
+more of the following states:
+
+    local changes    The working tree has uncommitted changes
+    pending commit   There are commits that have not been pushed upstream
+    no upstream      The branch has commits but no upstream to push to
+    clean            Nothing outstanding
+
+Subdirectories of a discovered repository are not searched, as repositories
+are never cloned inside other repositories.
+
+Example:
+    # Check every server config repo cloned under ~/servers
+    $SCRIPT_NAME status ~/servers
+EOF
+}
+
+# Main
+case "${1:-}" in
+    "")
+        usage
+        exit 1
+        ;;
+    help|--help|-h)
+        usage
+        exit 0
+        ;;
+    status)
+        shift
+        cmd_status "$@"
+        ;;
+    *)
+        echo "Error: Unknown subcommand: $1" >&2
+        echo "Run '$SCRIPT_NAME help' for usage." >&2
+        exit 1
+        ;;
+esac
