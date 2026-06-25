@@ -25,6 +25,16 @@ report_repo() {
     local rel="${dir#"$ROOT"/}"
     [[ "$rel" == "$dir" ]] && rel="."
 
+    # Current branch (or a short commit description for a detached HEAD).
+    # symbolic-ref exits non-zero on a detached HEAD; tolerate that under set -e.
+    local branch
+    branch=$(git_in "$dir" symbolic-ref --short HEAD) || branch=""
+    if [[ -z "$branch" ]]; then
+        local commit
+        commit=$(git_in "$dir" rev-parse --short HEAD) || commit=""
+        branch="detached@${commit:-?}"
+    fi
+
     local states=()
 
     # Uncommitted work in the working tree (staged, modified or untracked)
@@ -52,7 +62,7 @@ report_repo() {
         status="${status%, }"
     fi
 
-    printf '%-50s %s\n' "$rel" "$status"
+    printf '%-50s %-20s %s\n' "$rel" "$branch" "$status"
 }
 
 # Recursively walk a directory tree. When a cloned repository is found it is
@@ -100,8 +110,10 @@ Usage:
 
     $SCRIPT_NAME help                  Show this help message
 
-Each repository found under the parent directory is reported with one or
-more of the following states:
+Each repository found under the parent directory is reported with its
+currently checked-out branch (or "detached@<commit>" for a detached HEAD,
+making it easy to spot repos switched away from their default branch) and
+one or more of the following states:
 
     local changes    The working tree has uncommitted changes
     pending commit   There are commits that have not been pushed upstream
